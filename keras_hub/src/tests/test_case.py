@@ -1920,6 +1920,8 @@ class TestCase(KerasTestCase):
         config,
         backbone_cls,
         task_cls=None,
+        ignored_reference_tensors=None,
+        derived_weights=None,
         known_failures=None,
     ):
         """Check a transformers converter against the transformers model.
@@ -1931,12 +1933,16 @@ class TestCase(KerasTestCase):
 
         - `from_preset` succeeds and returns `backbone_cls` (and `task_cls`,
           if given);
+        - the converter reads every stored tensor and assigns every Keras
+          weight, except those named in `ignored_reference_tensors` and
+          `derived_weights`;
         - every output (hidden states, pooled output, and the
           logits of `task_cls`) differs from transformers by at most
           `reference_parity.PARITY_THRESHOLD` times the root mean square of
           the transformers output, at every valid position.
 
-        A negative control checks the test itself. This helper supports text
+        A negative control and a second load without the audit check the
+        test itself. This helper supports text
         models with `token_ids`, `padding_mask`, and optional
         `segment_ids`. The backbone must expose `token_embedding`. The
         load, forward pass, and negative control run on the CPU. Rolling
@@ -1961,6 +1967,13 @@ class TestCase(KerasTestCase):
                 load must return.
             task_cls: Optional `type[Task]`. The keras-hub task class to load
                 through, whose logits are then compared too.
+            ignored_reference_tensors: Optional dict from an fnmatch pattern
+                on stored tensor keys to the reason they are not read. Each
+                pattern must match only tensors that are not read.
+            derived_weights: Optional dict from an fnmatch pattern on Keras
+                weight paths to the reason they are not assigned: weights
+                that the model computes from its config instead of loading.
+                Each pattern must match only weights that are not assigned.
             known_failures: Optional dict from `"revealing"` to a tuple
                 `(reason, max_error)`: what is wrong today (and the issue, once
                 filed), and the largest error the check may reach, about
@@ -1974,6 +1987,8 @@ class TestCase(KerasTestCase):
             self.skipTest("Reference parity tests do not run on OpenVINO.")
         from keras_hub.src.tests import reference_parity
 
+        ignored_reference_tensors = ignored_reference_tensors or {}
+        derived_weights = derived_weights or {}
         if known_failures is None:
             known_failures = {}
         header = (
@@ -1982,6 +1997,12 @@ class TestCase(KerasTestCase):
             f"{(task_cls or backbone_cls).__name__}):"
         )
         problems = reference_parity.check_config(reference_class, config)
+        problems += reference_parity.check_reasons(
+            "ignored_reference_tensors", ignored_reference_tensors
+        )
+        problems += reference_parity.check_reasons(
+            "derived_weights", derived_weights
+        )
         problems += reference_parity.check_known_failures(known_failures)
         if problems:
             self.fail("\n".join([header] + problems))
@@ -1993,6 +2014,8 @@ class TestCase(KerasTestCase):
                 config,
                 backbone_cls,
                 task_cls,
+                ignored_reference_tensors,
+                derived_weights,
                 directory,
             )
         expected_checks = set(reference_parity.FAILURE_HINTS)
