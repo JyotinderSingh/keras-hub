@@ -73,6 +73,24 @@ def write_hf_preset(preset_dir, config, weights=None, extra_files=None):
 
 
 class ConvertMobileBertTest(TestCase):
+    def test_reference_parity(self):
+        self.run_reference_parity_test(
+            model_type="mobilebert",
+            reference_class="MobileBertModel",
+            config={
+                "vocab_size": 211,
+                "hidden_size": 64,
+                "intermediate_size": 96,
+                "num_hidden_layers": 3,
+                "num_attention_heads": 8,
+                "max_position_embeddings": 64,
+                "embedding_size": 32,
+                "type_vocab_size": 3,
+                "pad_token_id": 0,
+            },
+            backbone_cls=MobileBertBackbone,
+        )
+
     @pytest.mark.large
     def test_convert_mnli_preset(self):
         model = MobileBertBackbone.from_preset(

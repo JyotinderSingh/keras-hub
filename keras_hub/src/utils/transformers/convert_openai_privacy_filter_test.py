@@ -102,6 +102,28 @@ def _convert_tokenizer_json(directory, merges=None, pre_tokenizer=None, **kw):
 
 
 class TestTask(TestCase):
+    def test_reference_parity(self):
+        self.run_reference_parity_test(
+            model_type="openai_privacy_filter",
+            reference_class="OpenAIPrivacyFilterForTokenClassification",
+            config={
+                "vocab_size": 211,
+                "hidden_size": 64,
+                "intermediate_size": 96,
+                "num_hidden_layers": 3,
+                "num_attention_heads": 6,
+                "num_key_value_heads": 3,
+                "head_dim": 16,
+                "num_local_experts": 8,
+                "num_experts_per_tok": 2,
+                "sliding_window": 8,
+                "eos_token_id": 1,
+                "pad_token_id": 0,
+            },
+            backbone_cls=OpenAIPrivacyFilterBackbone,
+            task_cls=OpenAIPrivacyFilterTokenClassifier,
+        )
+
     def test_convert_config(self):
         hf_config = HF_CONFIG
         # `intermediate_size` differs from `hidden_size`, so a swap shows.
