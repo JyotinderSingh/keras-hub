@@ -37,6 +37,22 @@ class ConvertGPTNeoXTest(TestCase):
             "rotary_emb_base": 10000,
         }
 
+    def test_reference_parity(self):
+        self.run_reference_parity_test(
+            model_type="gpt_neox",
+            reference_class="GPTNeoXForCausalLM",
+            config={
+                "vocab_size": 211,
+                "hidden_size": 64,
+                "intermediate_size": 96,
+                "num_hidden_layers": 3,
+                "num_attention_heads": 4,
+                "max_position_embeddings": 64,
+            },
+            backbone_cls=GPTNeoXBackbone,
+            task_cls=GPTNeoXCausalLM,
+        )
+
     @pytest.mark.large
     def test_convert_tiny_preset(self):
         model = GPTNeoXCausalLM.from_preset("hf://EleutherAI/pythia-14m")
