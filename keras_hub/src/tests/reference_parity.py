@@ -10,11 +10,13 @@ torch, transformers and safetensors are imported inside functions, so that
 importing this module needs none of them.
 """
 
+import collections.abc
 import contextlib
 import hashlib
 import math
 import os
 import random
+import sys
 import tempfile
 import traceback
 
@@ -35,13 +37,15 @@ from keras_hub.src.models.backbone import Backbone
 PARITY_THRESHOLD = 1e-4
 # The negative control must move every output by more than this.
 NEGATIVE_CONTROL_MIN_ERROR = 1e-2
-# Where to look first when the outputs differ.
-FAILURE_HINT = (
-    "Weights drawn at full scale: look for a swapped, transposed or "
-    "mis-split tensor, layers in the wrong order, or a computation that "
-    "differs from transformers (an activation, an attention scale, mask "
-    "or window, a position encoding)."
-)
+# Where to look first when the outputs differ under a check.
+FAILURE_HINTS = {
+    "revealing": (
+        "Weights drawn at full scale: look for a swapped, transposed or "
+        "mis-split tensor, layers in the wrong order, or a computation that "
+        "differs from transformers (an activation, an attention scale, mask "
+        "or window, a position encoding)."
+    ),
+}
 # Length of the four input rows, long enough for every padding pattern.
 SEQUENCE_LENGTH = 17
 # Input ids are drawn from [MIN_TOKEN_ID, vocab_size), so that no special
@@ -49,6 +53,11 @@ SEQUENCE_LENGTH = 17
 MIN_TOKEN_ID = 5
 # Seeds the weight draws, the inputs and the Keras initializers.
 SEED = 0
+# The `max_error` of a known failure may be at most this many times what it
+# measures, so that it stays close to the known error. A known failure still
+# hides every defect smaller than itself: give a code path that fails its own
+# test method, and keep it out of the main test.
+MAX_ERROR_SLACK = 10
 
 STATUS_TEXT = {
     "shape": "shapes differ",
@@ -59,21 +68,97 @@ STATUS_TEXT = {
 }
 
 
-def judge_checks(comparisons):
-    """Judges the parity checks.
+def check_known_failures(known_failures):
+    """Returns a list of problems with the `known_failures` of a test."""
+    if not isinstance(known_failures, collections.abc.Mapping):
+        return [
+            "`known_failures` must be a mapping from check name to "
+            "`(reason, max_error)`."
+        ]
+    problems = []
+    for check, value in known_failures.items():
+        if check not in FAILURE_HINTS:
+            problems.append(
+                f"`known_failures`: `{check}` is not a parity check "
+                f"({', '.join(FAILURE_HINTS)})."
+            )
+        elif not (
+            isinstance(value, tuple)
+            and len(value) == 2
+            and isinstance(value[0], str)
+            and value[0].strip()
+            and isinstance(value[1], (int, float))
+            and not isinstance(value[1], bool)
+            and PARITY_THRESHOLD < value[1] <= sys.float_info.max
+        ):
+            problems.append(
+                f"`known_failures`: `{check}` needs a tuple `(reason, "
+                "max_error)`: a non-empty reason and a finite upper "
+                f"bound above {PARITY_THRESHOLD:.0e}."
+            )
+    return problems
+
+
+def apply_known_failures(comparisons, known_failures):
+    """Judges the parity checks against the known failures of a test.
 
     `comparisons` maps each check that ran to the comparison of its
-    outputs.
+    outputs, and `known_failures` maps one to `(reason, max_error)`. A
+    known failure is excused only while its largest error is strictly
+    above `PARITY_THRESHOLD` and in the inclusive range
+    `[max_error / MAX_ERROR_SLACK, max_error]`. This catches a new
+    defect larger than the known one, but a smaller defect may be
+    masked by the accepted aggregate error.
 
     Returns:
-        A list of strings: the failures, each with a hint.
+        A tuple `(failures, expected)` of lists of strings: the failures
+        that are not excused, including known failures that are gone, and
+        the excused known failures.
     """
-    if "revealing" not in comparisons:
-        return []
-    failure = check_parity(comparisons["revealing"])
-    if failure is None:
-        return []
-    return [f"revealing: {failure}\n  {FAILURE_HINT}"]
+    failures, expected = [], []
+    for check, hint in FAILURE_HINTS.items():
+        if check not in comparisons:
+            continue
+        comparison = comparisons[check]
+        error = largest_error(comparison)
+        if check not in known_failures:
+            if error > PARITY_THRESHOLD:
+                failure = format_parity_failure(comparison)
+                failures.append(f"{check}: {failure}\n  {hint}")
+            continue
+        reason, max_error = known_failures[check]
+        if error <= PARITY_THRESHOLD:
+            failures.append(
+                f"known failure `{check}` no longer happens; remove it from "
+                f"known_failures (reason was: {reason})"
+            )
+            continue
+        failure = format_parity_failure(comparison)
+        if not math.isfinite(error):
+            failures.append(
+                f"{check}: {failure}\n  Invalid comparison cannot be excused "
+                f"as a known failure (reason was: {reason})\n  {hint}"
+            )
+        elif error > max_error:
+            failures.append(
+                f"{check}: {failure}\n  This is above the max_error "
+                f"{max_error:g} of its known failure: a new defect, or the "
+                f"known one grew (reason was: {reason})\n  {hint}"
+            )
+        elif error < max_error / MAX_ERROR_SLACK:
+            failures.append(
+                f"known failure `{check}` shrank to {error:.2e}, less than "
+                f"1/{MAX_ERROR_SLACK} of its max_error {max_error:g}: if a "
+                "fix landed, the remaining error is another defect; update "
+                "the reason and max_error to it, or remove the entry (reason "
+                f"was: {reason})"
+            )
+        else:
+            expected.append(
+                f"{check}: {reason}\n  measured: {failure} (max_error "
+                f"{max_error:g})"
+            )
+    return failures, expected
 
 
 def unit_draw(seed, key, shape):
@@ -382,14 +467,19 @@ def largest_error(comparison):
     )
 
 
-def check_parity(comparison):
-    """Returns `None` if all outputs are within the threshold."""
-    if largest_error(comparison) <= PARITY_THRESHOLD:
-        return None
+def format_parity_failure(comparison):
+    """Formats a failing comparison against `PARITY_THRESHOLD`."""
     return (
         f"per-position error above {PARITY_THRESHOLD:.0e}: "
         f"{format_comparison(comparison)}"
     )
+
+
+def check_parity(comparison):
+    """Returns `None` if all outputs are within the threshold."""
+    if largest_error(comparison) <= PARITY_THRESHOLD:
+        return None
+    return format_parity_failure(comparison)
 
 
 def format_comparison(comparison):
@@ -516,8 +606,8 @@ def run_checks(
 
     The arguments are those of `TestCase.run_reference_parity_test`, and
     `directory` is an empty directory for the checkpoints. Returns a tuple
-    `(problems, comparisons, notes)`: the failures other than a parity
-    failure (a failed load,
+    `(problems, comparisons, notes)`: the failures that no known
+    failure can excuse (a failed load,
     a wrong test argument, test machinery that does not work), the
     comparison of the outputs under each check that ran, and what was
     measured.
@@ -555,7 +645,7 @@ def run_checks(
         comparison = compare_outputs(outputs, reference, padding_mask)
         comparisons["revealing"] = comparison
         notes.append(f"revealing: {format_comparison(comparison)}")
-        if check_parity(comparison) is None:
+        if largest_error(comparison) <= PARITY_THRESHOLD:
             error, control_problems = check_negative_control(
                 backbone, task, inputs, reference, padding_mask
             )

@@ -5,6 +5,7 @@ from unittest import mock
 
 import keras
 import numpy as np
+import pytest
 from absl.testing import parameterized
 
 from keras_hub.src.models.gpt2.gpt2_backbone import GPT2Backbone
@@ -24,6 +25,11 @@ GPT2_CONFIG = {
     "bos_token_id": 1,
     "eos_token_id": 1,
 }
+# The reasons of known failures in these tests.
+MISTRAL_FLOAT16 = (
+    "convert_mistral rounds every weight to float16, so a float32 "
+    "checkpoint does not load exactly."
+)
 
 
 class ReferenceParityTest(TestCase):
@@ -249,24 +255,148 @@ class ReferenceParityTest(TestCase):
             check({"hidden": ("ok", 0.0), "logits": ("nonfinite_keras", None)}),
         )
 
-    def test_judge_checks(self):
-        def judge(**errors):
+    def test_check_known_failures(self):
+        check = reference_parity.check_known_failures
+        known = {"revealing": (MISTRAL_FLOAT16, 3e-4)}
+        self.assertEqual(check(known), [])
+        problems = check(
+            {
+                "unread": ("Not read.", 1.0),
+                "revealing": MISTRAL_FLOAT16,
+            }
+        )
+        self.assertLen(problems, 2)
+        self.assertIn("`unread` is not a parity check", problems[0])
+        for problem in problems[1:]:
+            self.assertIn("needs a tuple `(reason, max_error)`", problem)
+        # The reason must not be empty.
+        self.assertLen(check({"revealing": (" ", 1e-2)}), 1)
+        # `max_error` must be above the threshold, finite, and not a bool.
+        for bad_max in (
+            1e-4,
+            True,
+            float("inf"),
+            float("nan"),
+            10**400,
+        ):
+            self.assertLen(check({"revealing": (MISTRAL_FLOAT16, bad_max)}), 1)
+        for bad_container in ([], ["revealing"], False):
+            problems = check(bad_container)
+            self.assertLen(problems, 1)
+            self.assertIn("must be a mapping", problems[0])
+
+    def test_apply_known_failures(self):
+        def apply(known_failures, **errors):
             comparisons = {
                 check: {"hidden": ("ok", error)}
                 for check, error in errors.items()
             }
-            return reference_parity.judge_checks(comparisons)
+            return reference_parity.apply_known_failures(
+                comparisons, known_failures
+            )
 
-        # A failing check is a failure, with a hint.
-        failures = judge(revealing=2e-4)
+        known = {"revealing": (MISTRAL_FLOAT16, 3e-2)}
+        # A known failure within its max_error is expected.
+        self.assertEqual(
+            apply(known, revealing=1.3e-2),
+            (
+                [],
+                [
+                    f"revealing: {MISTRAL_FLOAT16}\n  measured: per-position "
+                    "error above 1e-04: hidden 1.30e-02 (max_error 0.03)"
+                ],
+            ),
+        )
+        # A failure that is not listed is a failure, with a hint.
+        failures, expected = apply({}, revealing=2e-4)
+        self.assertEqual(expected, [])
         self.assertLen(failures, 1)
         self.assertStartsWith(
             failures[0],
             "revealing: per-position error above 1e-04: hidden 2.00e-04\n  "
             "Weights drawn at full scale: look for a swapped, transposed",
         )
-        # A check that did not run, as after a failed load, is not judged.
-        self.assertEqual(judge(), [])
+        # A known failure that no longer happens is a failure.
+        self.assertEqual(
+            apply(known, revealing=1e-5),
+            (
+                [
+                    "known failure `revealing` no longer happens; remove it "
+                    f"from known_failures (reason was: {MISTRAL_FLOAT16})"
+                ],
+                [],
+            ),
+        )
+        # So is one above its max_error: a new defect, or the known one grew.
+        failures, _ = apply(known, revealing=0.5)
+        self.assertIn("This is above the max_error 0.03", failures[0])
+        self.assertIn("look for a swapped, transposed", failures[0])
+        failures, _ = reference_parity.apply_known_failures(
+            {"revealing": {"hidden": ("nonfinite_keras", None)}}, known
+        )
+        self.assertIn("NaN or inf in the Keras output", failures[0])
+        # Even an infinite max_error cannot excuse an invalid comparison.
+        failures, expected = reference_parity.apply_known_failures(
+            {"revealing": {"hidden": ("shape", None)}},
+            {"revealing": (MISTRAL_FLOAT16, float("inf"))},
+        )
+        self.assertEqual(expected, [])
+        self.assertIn("Invalid comparison cannot be excused", failures[0])
+        # And one far below it, whose max_error would hide a new defect.
+        failures, _ = apply(known, revealing=1e-3)
+        self.assertIn("less than 1/10 of its max_error 0.03", failures[0])
+        self.assertIn("the remaining error is another defect", failures[0])
+        # A known failure whose check did not run, as after a failed load,
+        # is not judged.
+        self.assertEqual(apply(known), ([], []))
+
+    @parameterized.named_parameters(
+        ("exact_lower_bound", 0.0055, True),
+        ("below_lower_bound", float(np.nextafter(0.0055, 0.0)), False),
+        ("exact_upper_bound", 0.055, True),
+        ("above_upper_bound", float(np.nextafter(0.055, 1.0)), False),
+        ("equal_to_threshold", reference_parity.PARITY_THRESHOLD, False),
+    )
+    def test_apply_known_failures_bounds(self, error, is_expected):
+        known = {"revealing": (MISTRAL_FLOAT16, 0.055)}
+        failures, expected = reference_parity.apply_known_failures(
+            {"revealing": {"hidden": ("ok", error)}}, known
+        )
+        if is_expected:
+            self.assertEqual(failures, [])
+            self.assertLen(expected, 1)
+        else:
+            self.assertEqual(expected, [])
+            self.assertLen(failures, 1)
+            if error == reference_parity.PARITY_THRESHOLD:
+                self.assertIn("no longer happens", failures[0])
+            elif error > 0.055:
+                self.assertIn("above the max_error 0.055", failures[0])
+            else:
+                self.assertIn("less than 1/10 of its max_error", failures[0])
+
+    def test_apply_known_failures_mixed_outputs(self):
+        known = {"revealing": (MISTRAL_FLOAT16, 0.03)}
+        failures, expected = reference_parity.apply_known_failures(
+            {"revealing": {"hidden": ("ok", 1e-5), "logits": ("ok", 0.015)}},
+            known,
+        )
+        self.assertEqual(failures, [])
+        self.assertLen(expected, 1)
+        self.assertIn("logits 1.50e-02", expected[0])
+        for bad_status in ("nonfinite_keras", "missing_reference", "shape"):
+            failures, expected = reference_parity.apply_known_failures(
+                {
+                    "revealing": {
+                        "hidden": ("ok", 0.015),
+                        "logits": (bad_status, None),
+                    }
+                },
+                known,
+            )
+            self.assertEqual(expected, [])
+            self.assertLen(failures, 1)
+            self.assertIn("Invalid comparison cannot be excused", failures[0])
 
     def test_compare_outputs_missing_and_masking(self):
         ones = np.ones((1, 2, 1))
@@ -432,7 +562,7 @@ class ReferenceParityTest(TestCase):
         self.assertEqual(list(outputs), ["hidden"])
         self.assertAllEqual(outputs["hidden"], np.ones((1, 2, 3)))
 
-    def run_with_errors(self, errors, problems=()):
+    def run_with_errors(self, errors, problems=(), known_failures=None):
         comparisons = {
             check: {"hidden": ("ok", error)} for check, error in errors.items()
         }
@@ -449,12 +579,26 @@ class ReferenceParityTest(TestCase):
                 reference_class="GPT2LMHeadModel",
                 config=GPT2_CONFIG,
                 backbone_cls=GPT2Backbone,
+                known_failures=known_failures,
             )
 
-    def test_failures_fail_the_test(self):
+    def test_known_failures_are_strict(self):
         passing = {"revealing": 1e-5}
         failing = {"revealing": 1.3e-2}
+        known = {"revealing": (MISTRAL_FLOAT16, 3e-2)}
         self.run_with_errors(passing)
+        # The test shows as XFAIL, with the reasons. `pytest.xfail` is
+        # patched, so that this test passes under `pytest --runxfail` too.
+        xfailed = pytest.xfail.Exception
+        with mock.patch.object(pytest, "xfail", side_effect=xfailed) as xfail:
+            with self.assertRaises(xfailed):
+                self.run_with_errors(failing, known_failures=known)
+        self.assertIn(MISTRAL_FLOAT16, xfail.call_args.args[0])
+        # `pytest --runxfail` makes `pytest.xfail` return; the test fails.
+        with mock.patch.object(pytest, "xfail") as xfail:
+            with self.assertRaisesRegex(AssertionError, "convert_mistral"):
+                self.run_with_errors(failing, known_failures=known)
+        xfail.assert_called_once()
         with self.assertRaisesRegex(
             AssertionError, "revealing: per-position error above 1e-04"
         ) as caught:
@@ -466,9 +610,65 @@ class ReferenceParityTest(TestCase):
             "(GPT2LMHeadModel against GPT2Backbone):",
         )
         self.assertIn("\nMeasured:\n  converter: convert_gpt2", message)
-        # Problems fail the test, even when every parity check passes.
-        with self.assertRaisesRegex(AssertionError, "negative control"):
-            self.run_with_errors(passing, ["negative control: blind"])
+        with self.assertRaisesRegex(
+            AssertionError,
+            "known failure `revealing` no longer happens; remove it",
+        ):
+            self.run_with_errors(passing, known_failures=known)
+        # A new defect cannot hide behind a known failure.
+        with self.assertRaisesRegex(AssertionError, "above the max_error"):
+            self.run_with_errors({"revealing": 0.5}, known_failures=known)
+        # Problems are never known failures; list excused ones too.
+        with mock.patch.object(pytest, "xfail") as xfail:
+            with self.assertRaises(AssertionError) as caught:
+                self.run_with_errors(
+                    failing, ["negative control: blind"], known_failures=known
+                )
+        xfail.assert_not_called()
+        message = str(caught.exception)
+        self.assertIn("negative control: blind", message)
+        self.assertIn("Known failures that still fail:", message)
+        self.assertIn("revealing:", message)
+        # Missing or unexpected checks fail closed without load problems.
+        for bad_errors in ({}, dict(failing, extra=1e-5)):
+            with mock.patch.object(pytest, "xfail") as xfail:
+                with self.assertRaisesRegex(AssertionError, "expected checks"):
+                    self.run_with_errors(bad_errors, known_failures=known)
+            xfail.assert_not_called()
+        # A load problem with no comparisons shows only the load problem.
+        with self.assertRaises(AssertionError) as caught:
+            self.run_with_errors({}, ["load: failed"], known_failures=known)
+        self.assertIn("load: failed", str(caught.exception))
+        self.assertNotIn("expected checks", str(caught.exception))
+
+    def test_bad_arguments_fail_before_running(self):
+        with mock.patch.object(reference_parity, "run_checks") as run_checks:
+            with self.assertRaisesRegex(AssertionError, "needs a tuple"):
+                self.run_reference_parity_test(
+                    model_type="gpt2",
+                    reference_class="GPT2LMHeadModel",
+                    config=GPT2_CONFIG,
+                    backbone_cls=GPT2Backbone,
+                    known_failures={"revealing": ""},
+                )
+        run_checks.assert_not_called()
+
+    @parameterized.named_parameters(
+        ("empty_list", []),
+        ("nonempty_list", ["revealing"]),
+        ("bool_false", False),
+    )
+    def test_malformed_known_failures_fail_before_running(self, bad_value):
+        with mock.patch.object(reference_parity, "run_checks") as run_checks:
+            with self.assertRaisesRegex(AssertionError, "must be a mapping"):
+                self.run_reference_parity_test(
+                    model_type="gpt2",
+                    reference_class="GPT2LMHeadModel",
+                    config=GPT2_CONFIG,
+                    backbone_cls=GPT2Backbone,
+                    known_failures=bad_value,
+                )
+        run_checks.assert_not_called()
 
     def test_describe_load_failure(self):
         def convert_weights():
